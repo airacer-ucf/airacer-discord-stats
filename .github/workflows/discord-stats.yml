@@ -1,0 +1,72 @@
+name: Update Discord stats
+
+# Fetches the AI Racer Discord member and online counts every 30 minutes
+# and saves them to discord.json in this repository. The website reads
+# that file instead of contacting Discord directly.
+
+on:
+  schedule:
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: discord-stats
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      - name: Fetch counts from Discord
+        env:
+          INVITE: ${{ secrets.DISCORD_INVITE }}
+        run: |
+          set -euo pipefail
+          code="${INVITE%%\?*}"
+          code="${code%/}"
+          code="${code##*/}"
+          if [ -z "$code" ]; then
+            echo "The DISCORD_INVITE secret is missing. Add it under Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+
+          curl -fsS --retry 3 --retry-delay 5 \
+            -A "AIRacerStats/1.0 (+https://airacer.cecs.ucf.edu)" \
+            -H "Accept: application/json" \
+            "https://discord.com/api/v10/invites/${code}?with_counts=true" \
+            -o raw.json
+
+          jq '{members: .approximate_member_count, online: .approximate_presence_count, updated: (now | todate)}' raw.json > discord.json.new
+          rm -f raw.json
+
+          if ! jq -e '(.members | type) == "number"' discord.json.new > /dev/null; then
+            echo "Discord answered without member counts. Is the invite still valid?"
+            exit 1
+          fi
+
+          if [ -f discord.json ] && [ "$(jq -c '{members, online}' discord.json)" = "$(jq -c '{members, online}' discord.json.new)" ]; then
+            echo "Counts unchanged: $(jq -c '{members, online}' discord.json)"
+            rm -f discord.json.new
+          else
+            mv discord.json.new discord.json
+            echo "New counts: $(jq -c '{members, online}' discord.json)"
+          fi
+
+      - name: Save changes
+        run: |
+          if git diff --quiet -- discord.json 2>/dev/null && git ls-files --error-unmatch discord.json > /dev/null 2>&1; then
+            echo "Nothing to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add discord.json
+          git commit -m "Update Discord stats"
+          git push
